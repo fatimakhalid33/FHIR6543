@@ -164,17 +164,28 @@
 
     // Reads the signed-in patient (patient context from SMART) and searches each
     // resource type for that patient. Follows every page, so nothing is cut off at 20.
+    // Reads the signed-in patient (patient context from SMART) and searches each
+    // resource type for that patient. Heart results get their own search by LOINC
+    // code, so they are never pushed out by hundreds of other results.
+    var loadProblems = [];
     function loadRecord(client) {
       var id = encodeURIComponent(client.patient.id);
+      var heartCodes = BP.concat(HDL, LDL).map(function (c) { return "http://loinc.org|" + c; }).join(",");
+      loadProblems = [];
       return Promise.all([
         client.patient.read(),
-        searchAll(client, "Condition?patient=" + id),
-        searchAll(client, "AllergyIntolerance?patient=" + id),
-        searchAll(client, "MedicationRequest?patient=" + id),
-        searchAll(client, "Immunization?patient=" + id),
-        searchAll(client, "Observation?patient=" + id + "&_count=100")
+        searchAll(client, "Condition?patient=" + id + "&_count=200", "conditions"),
+        searchAll(client, "AllergyIntolerance?patient=" + id + "&_count=200", "allergies"),
+        searchAll(client, "MedicationRequest?patient=" + id + "&_count=200", "medicines"),
+        searchAll(client, "Immunization?patient=" + id + "&_count=200", "immunizations"),
+        searchAll(client, "Observation?patient=" + id + "&code=" + encodeURIComponent(heartCodes) + "&_count=200", "blood pressure and cholesterol"),
+        searchAll(client, "Observation?patient=" + id + "&_count=200", "results")
       ]).then(function (r) {
-        var observations = r[5];
+        var seen = {}, observations = [];
+        r[5].concat(r[6]).forEach(function (o) {
+          var key = o.id || JSON.stringify(o);
+          if (!seen[key]) { seen[key] = true; observations.push(o); }
+        });
         record = {
           patient: r[0],
           problems: r[1],
@@ -189,10 +200,23 @@
       });
     }
 
-    function searchAll(client, query) {
-      return client.request(query, { pageLimit: 0, flat: true })
-        .then(function (items) { return (items || []).filter(Boolean); })
-        .catch(function () { return []; });
+    // Fetches one search and follows its "next" links (up to 10 pages).
+    // If a later page fails we keep what we already have. If the first page
+    // fails, the problem is shown on screen instead of being hidden.
+    function searchAll(client, query, label) {
+      var items = [];
+      function take(bundle, pagesLeft) {
+        (bundle && bundle.entry || []).forEach(function (e) {
+          if (e.resource && (!e.search || e.search.mode !== "include") && e.resource.resourceType !== "OperationOutcome") items.push(e.resource);
+        });
+        var next = (bundle && bundle.link || []).filter(function (l) { return l.relation === "next"; })[0];
+        if (!next || pagesLeft <= 0) return items;
+        return client.request(next.url).then(function (b) { return take(b, pagesLeft - 1); }, function () { return items; });
+      }
+      return client.request(query).then(function (b) { return take(b, 9); }, function (error) {
+        loadProblems.push("Could not load " + label + ": " + (error.message || String(error)));
+        return [];
+      });
     }
 
     function showRecord(data) {
@@ -217,6 +241,16 @@
       }, "No conditions recorded");
       fillList("allergies", data.allergies, function (a) { return codeText(a.code); }, "No allergies recorded");
       buildChoices(data);
+      var warn = document.getElementById("load-problems");
+      if (!warn) {
+        warn = document.createElement("p");
+        warn.id = "load-problems";
+        warn.style.cssText = "background:#fbe9e2;padding:10px 14px;border-radius:8px;color:#7a2e12";
+        var rec = document.getElementById("record");
+        rec.insertBefore(warn, rec.children[1] || null);
+      }
+      warn.hidden = !loadProblems.length;
+      warn.textContent = loadProblems.join(" · ");
     }
 
 
